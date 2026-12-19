@@ -5,12 +5,15 @@ Fetches city coordinates, 7-day forecast (max/min temperature, humidity,
 wind speed, rainfall) and air quality using the free Open-Meteo APIs.
 """
 
+import time
+
 import requests
 
 GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 TIMEOUT = 10
+RETRIES = 3
 
 
 class WeatherError(Exception):
@@ -18,22 +21,62 @@ class WeatherError(Exception):
 
 
 def _get_json(url, params):
-    """Send a GET request and return the JSON dictionary."""
-    try:
-        response = requests.get(url, params=params, timeout=TIMEOUT)
-        response.raise_for_status()
-        data = response.json()
-    except requests.exceptions.RequestException as error:
-        raise WeatherError(
-            "Internet / API error. Please check your connection."
-        ) from error
-    except ValueError as error:
-        raise WeatherError("Invalid data received from API.") from error
+    """Send a GET request (with retries) and return the JSON dictionary."""
+    host = url.split("/")[2]
+    last_problem = "no response"
 
-    if not isinstance(data, dict):
-        raise WeatherError("Invalid data received from API.")
+    for attempt in range(RETRIES):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                timeout=TIMEOUT,
+                headers={"User-Agent": "WeatherWise/1.0"}
+            )
 
-    return data
+            # Server busy or temporary problem: wait and try again
+            if response.status_code in (429, 500, 502, 503, 504):
+                last_problem = "server busy, status " + str(response.status_code)
+                time.sleep(1.5 * (attempt + 1))
+                continue
+
+            if response.status_code >= 400:
+                reason = ""
+
+                try:
+                    reason = str(response.json().get("reason", ""))
+                except ValueError:
+                    pass
+
+                raise WeatherError(
+                    "API error from " + host + " (status " +
+                    str(response.status_code) + "). " + reason
+                )
+
+            data = response.json()
+
+        except requests.exceptions.Timeout:
+            last_problem = "request timed out"
+            time.sleep(1.5 * (attempt + 1))
+            continue
+
+        except requests.exceptions.RequestException as error:
+            raise WeatherError(
+                "Could not connect to " + host + ": " + str(error)[:150]
+            ) from error
+
+        except ValueError as error:
+            raise WeatherError("Invalid data received from " + host + ".") from error
+
+        if not isinstance(data, dict):
+            raise WeatherError("Invalid data received from " + host + ".")
+
+        return data
+
+    raise WeatherError(
+        "Weather service is busy or not responding (" + last_problem +
+        "). Please try again in a minute."
+    )
 
 
 def get_coordinates(city):
